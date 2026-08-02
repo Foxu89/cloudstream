@@ -131,6 +131,8 @@ class PlayerView @JvmOverloads constructor(
         fun playerUpdated(player: Any?) {}
         /** Called on a short single-tap on empty player area (no swipe, no double-tap). */
         fun onSingleTap() {}
+        /** Called for every player event with its source preserved (used by sync tools like Watch Party). */
+        fun onSyncEvent(event: PlayerEvent) {}
         /** Called when the hold-for-speedup gesture starts (show=true) or ends (show=false). */
         fun onHoldSpeedUp(show: Boolean) {}
         /** Called during brightness swipe with the current extra-brightness alpha (0–1). */
@@ -739,6 +741,7 @@ class PlayerView @JvmOverloads constructor(
     fun mainCallback(event: PlayerEvent) {
         // We don't want to spam DownloadEvent.
         if (event !is DownloadEvent) Log.i(TAG, "Handle event: $event")
+        callbacks?.onSyncEvent(event)
         when (event) {
             is DownloadEvent -> callbacks?.onDownload(event)
             is ResizedEvent -> {

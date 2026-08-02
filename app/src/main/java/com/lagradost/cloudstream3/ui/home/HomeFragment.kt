@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.home
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
@@ -41,6 +42,7 @@ import com.lagradost.cloudstream3.databinding.FragmentHomeBinding
 import com.lagradost.cloudstream3.databinding.HomeEpisodesExpandedBinding
 import com.lagradost.cloudstream3.databinding.HomeSelectMainpageBinding
 import com.lagradost.cloudstream3.databinding.TvtypesChipsBinding
+import com.lagradost.cloudstream3.databinding.WatchPartyDialogBinding
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.observe
@@ -51,6 +53,11 @@ import com.lagradost.cloudstream3.ui.APIRepository.Companion.randomApi
 import com.lagradost.cloudstream3.ui.BaseFragment
 import com.lagradost.cloudstream3.ui.account.AccountHelper.showAccountSelectLinear
 import com.lagradost.cloudstream3.ui.account.AccountViewModel
+import com.lagradost.cloudstream3.ui.player.BasicLink
+import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
+import com.lagradost.cloudstream3.ui.player.LinkGenerator
+import com.lagradost.cloudstream3.ui.player.MediaInfo
+import com.lagradost.cloudstream3.ui.player.WatchPartyManager
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_PLAY_FILE
 import com.lagradost.cloudstream3.ui.search.SearchAdapter
@@ -678,6 +685,9 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homeSwitchAccount.setOnClickListener {
                 activity?.showAccountSelectLinear()
             }
+            homeWatchParty.setOnClickListener {
+                showWatchPartyJoinDialog()
+            }
 
             homeMasterAdapter = HomeParentItemAdapterPreview(
                 homeViewModel, accountViewModel
@@ -949,11 +959,66 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
         }*/
     }
 
+    private fun showWatchPartyJoinDialog() {
+        val ctx = context ?: return
+        val dialog = Dialog(ctx, R.style.DialogFullscreenPlayer)
+        val binding = WatchPartyDialogBinding.inflate(LayoutInflater.from(ctx), null, false)
+        dialog.setContentView(binding.root)
+        fixSystemBarsPadding(binding.root)
+
+        binding.watchPartyCreate.isGone = true
+        binding.watchPartyJoin.isGone = true
+        binding.watchPartyJoinHolder.isVisible = true
+
+        binding.watchPartyJoinSubmit.setOnClickListener {
+            val pin = binding.watchPartyPinInput.text?.toString()?.trim() ?: ""
+            if (pin.isEmpty()) return@setOnClickListener
+            binding.watchPartyJoinSubmit.isEnabled = false
+            binding.watchPartyProgress.isVisible = true
+            binding.watchPartyStatus.text = ctx.getString(R.string.watch_party_connecting)
+
+            val manager = WatchPartyManager(ctx.applicationContext)
+            manager.bind(
+                player = null,
+                onStatusText = {},
+                onStatusRes = { res -> showToast(res, Toast.LENGTH_SHORT) },
+                onChangeSource = null,
+                onPeerConnected = null,
+            )
+            manager.joinRoom(pin) { success, mediaInfo ->
+                binding.watchPartyJoinSubmit.isEnabled = true
+                binding.watchPartyProgress.isVisible = false
+                if (success && mediaInfo != null) {
+                    WatchPartyManager.pendingGuestSession = manager
+                    dialog.dismissSafe(activity)
+                    openPlayerForMediaInfo(mediaInfo)
+                } else {
+                    binding.watchPartyStatus.text =
+                        ctx.getString(R.string.watch_party_room_not_found)
+                }
+            }
+        }
+
+        binding.watchPartyCancel.setOnClickListener { dialog.dismissSafe(activity) }
+        dialog.show()
+    }
+
+    private fun openPlayerForMediaInfo(mediaInfo: MediaInfo) {
+        val url = mediaInfo.url
+        if (url.isBlank()) return
+        val generator = LinkGenerator(
+            listOf(BasicLink(url, mediaInfo.title)),
+            extract = false,
+            id = url.hashCode(),
+        )
+        val args = GeneratorPlayer.newInstance(generator, 0)
+        activity?.navigate(R.id.global_to_navigation_player, args)
+    }
+
     private fun handleTvBackPress(helper: BackPressedCallbackHelper.CallbackHelper) {
         // Only apply custom behavior on TV interface
         if (!isLayout(TV)) {
-            helper.runDefault()
-            return
+            helper.runDefault()            return
         }
         val currentFocus = activity?.currentFocus ?: run {
             helper.runDefault()

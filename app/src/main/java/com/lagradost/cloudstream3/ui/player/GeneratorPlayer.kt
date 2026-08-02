@@ -63,6 +63,7 @@ import com.lagradost.cloudstream3.databinding.DialogOnlineSubtitlesBinding
 import com.lagradost.cloudstream3.databinding.FragmentPlayerBinding
 import com.lagradost.cloudstream3.databinding.PlayerSelectSourceAndSubsBinding
 import com.lagradost.cloudstream3.databinding.PlayerSelectTracksBinding
+import com.lagradost.cloudstream3.databinding.WatchPartyDialogBinding
 import com.lagradost.cloudstream3.isAnimeOp
 import com.lagradost.cloudstream3.isEpisodeBased
 import com.lagradost.cloudstream3.isLiveStream
@@ -113,6 +114,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.SingleSelectionHelper.showDialog
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToEnglishLanguageName
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.SubtitleHelper.languages
 import com.lagradost.cloudstream3.utils.UIHelper.clipboardHelper
@@ -178,6 +180,8 @@ class GeneratorPlayer : FullScreenPlayer() {
     private lateinit var viewModel: PlayerGeneratorViewModel //by activityViewModels()
     private lateinit var sync: SyncViewModel
 
+    private var watchPartyManager: WatchPartyManager? = null
+
     private var currentSelectedLink: Pair<ExtractorLink?, ExtractorUri?>? = null
     private var currentSelectedSubtitles: SubtitleData? = null
     private val currentMeta: Any? get() = viewModel.state.generatorState?.meta
@@ -238,6 +242,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (player.getIsPlaying()) {
             viewModel.forceClearCache = false
         }
+        watchPartyManager?.onPlayerStatusChanged()
     }
 
     private fun noSubtitles(): Boolean {
@@ -538,8 +543,16 @@ class GeneratorPlayer : FullScreenPlayer() {
                 (if (sameEpisode) currentSelectedSubtitles else null) ?: getAutoSelectSubtitle(
                     subtitles, settings = true, downloads = true
                 ),
+                autoPlay = if (watchPartyManager?.isGuest == true) false else null,
                 preview = true
             )
+        }
+
+        // Watch Party: let the guest manager know a source finished loading so it can align.
+        if (watchPartyManager?.isGuest == true) {
+            watchPartyManager?.onSourceLoaded()
+        } else {
+            watchPartyManager?.onLocalSourceChanged(buildWatchPartyMediaInfo())
         }
 
         if (!sameEpisode) {
@@ -2224,7 +2237,137 @@ class GeneratorPlayer : FullScreenPlayer() {
     fun exitPlayer() {
         playerHostView?.exitFullscreen()
         player.release()
+        watchPartyManager?.release()
+        watchPartyManager = null
         activity?.popCurrentPage()
+    }
+
+    override fun onDestroy() {
+        watchPartyManager?.release()
+        watchPartyManager = null
+        super.onDestroy()
+    }
+
+    override fun onSyncEvent(event: PlayerEvent) {
+        watchPartyManager?.handlePlayerEvent(event)
+    }
+
+    private fun buildWatchPartyMediaInfo(): MediaInfo {
+        val (link, _) = currentSelectedLink ?: return MediaInfo("")
+        val url = link?.url ?: return MediaInfo("")
+        val meta = currentMeta
+        val title = when (meta) {
+            is ResultEpisode -> meta.headerName
+            else -> null
+        }
+        return MediaInfo(
+            url = url,
+            title = title,
+            position = player.getPosition() ?: 0L,
+            referer = link.referer.ifBlank { null },
+            headers = link.headers,
+            quality = link.quality,
+            type = link.type.name,
+        )
+    }
+
+    private fun loadWatchPartyMediaInfo(mediaInfo: MediaInfo) {
+        if (mediaInfo.url.isBlank()) return
+        val type = runCatching { ExtractorLinkType.valueOf(mediaInfo.type ?: "") }
+            .getOrNull() ?: ExtractorLinkType.VIDEO
+        val link = newExtractorLink(
+            "WatchParty",
+            mediaInfo.title ?: mediaInfo.url,
+            mediaInfo.url,
+            type = type,
+        ) {
+            this.referer = mediaInfo.referer ?: ""
+            this.quality = mediaInfo.quality
+            this.headers = mediaInfo.headers
+        }
+        val pair = link to null
+        currentSelectedLink = pair
+        isNextEpisode = false
+        loadLink(pair, sameEpisode = false)
+    }
+
+    private fun createWatchPartyRoom(onResult: (Boolean, String?) -> Unit) {
+        val mediaInfo = buildWatchPartyMediaInfo()
+        if (mediaInfo.url.isBlank()) {
+            showToast(R.string.no_links_found_toast, Toast.LENGTH_LONG)
+            onResult(false, null)
+            return
+        }
+        watchPartyManager?.createRoom(mediaInfo, onResult)
+    }
+
+    private fun joinWatchPartyRoom(pin: String, onResult: (Boolean) -> Unit) {
+        watchPartyManager?.joinRoom(pin) { success, mediaInfo ->
+            if (success && mediaInfo != null) {
+                loadWatchPartyMediaInfo(mediaInfo)
+            }
+            onResult(success)
+        }
+    }
+
+    private fun showWatchPartyDialog() {
+        val ctx = context ?: return
+        val dialog = Dialog(ctx, R.style.DialogFullscreenPlayer)
+        val binding = WatchPartyDialogBinding.inflate(LayoutInflater.from(ctx), null, false)
+        dialog.setContentView(binding.root)
+        fixSystemBarsPadding(binding.root)
+
+        binding.watchPartyCreate.setOnClickListener {
+            binding.watchPartyCreate.isEnabled = false
+            binding.watchPartyProgress.isVisible = true
+            binding.watchPartyStatus.text = ctx.getString(R.string.watch_party_connecting)
+            createWatchPartyRoom { success, pin ->
+                binding.watchPartyCreate.isEnabled = true
+                binding.watchPartyProgress.isVisible = false
+                if (success && pin != null) {
+                    binding.watchPartyCreate.isGone = true
+                    binding.watchPartyJoin.isGone = true
+                    binding.watchPartyPinHolder.isVisible = true
+                    binding.watchPartyPinDisplay.text =
+                        ctx.getString(R.string.watch_party_your_pin, pin)
+                    binding.watchPartyStatus.text = ctx.getString(R.string.watch_party_waiting)
+                } else {
+                    binding.watchPartyStatus.text = ctx.getString(R.string.watch_party_error)
+                }
+            }
+        }
+
+        binding.watchPartyJoin.setOnClickListener {
+            binding.watchPartyJoinHolder.isVisible = true
+            binding.watchPartyJoin.isEnabled = false
+        }
+
+        binding.watchPartyJoinSubmit.setOnClickListener {
+            val pin = binding.watchPartyPinInput.text?.toString()?.trim() ?: ""
+            if (pin.isEmpty()) return@setOnClickListener
+            binding.watchPartyJoinSubmit.isEnabled = false
+            binding.watchPartyProgress.isVisible = true
+            binding.watchPartyStatus.text = ctx.getString(R.string.watch_party_connecting)
+            joinWatchPartyRoom(pin) { success ->
+                binding.watchPartyJoinSubmit.isEnabled = true
+                binding.watchPartyProgress.isVisible = false
+                if (success) {
+                    dialog.dismissSafe(activity)
+                } else {
+                    binding.watchPartyStatus.text =
+                        ctx.getString(R.string.watch_party_room_not_found)
+                }
+            }
+        }
+
+        binding.watchPartyCopy.setOnClickListener {
+            val pin = watchPartyManager?.currentPin ?: return@setOnClickListener
+            clipboardHelper(txt(R.string.watch_party), pin)
+            showToast(R.string.watch_party_copied, Toast.LENGTH_SHORT)
+        }
+
+        binding.watchPartyCancel.setOnClickListener { dialog.dismissSafe(activity) }
+        dialog.show()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -2251,6 +2394,24 @@ class GeneratorPlayer : FullScreenPlayer() {
             return
         }
         viewModel.attachGenerator(generator, index)
+
+        // Watch Party: adopt a pending guest session (join from Home) or create a fresh manager.
+        if (watchPartyManager == null) {
+            val pending = WatchPartyManager.pendingGuestSession
+            watchPartyManager = if (pending != null) {
+                WatchPartyManager.pendingGuestSession = null
+                pending
+            } else {
+                WatchPartyManager(requireContext())
+            }
+            watchPartyManager?.bind(
+                player = player,
+                onStatusText = { text -> showToast(text, Toast.LENGTH_SHORT) },
+                onStatusRes = { res -> showToast(res, Toast.LENGTH_SHORT) },
+                onChangeSource = { mediaInfo -> loadWatchPartyMediaInfo(mediaInfo) },
+                onPeerConnected = { _ -> },
+            )
+        }
 
         context?.let { ctx ->
             val settingsManager = PreferenceManager.getDefaultSharedPreferences(ctx)
@@ -2315,6 +2476,11 @@ class GeneratorPlayer : FullScreenPlayer() {
             playerBinding?.downloadHeader?.let {
                 it.isVisible = !it.isVisible
             }
+        }
+
+        playerBinding?.playerWatchPartyBtt?.setOnClickListener {
+            autoHide()
+            showWatchPartyDialog()
         }
 
         observe(viewModel.currentStamps) { (stamps, instance) ->

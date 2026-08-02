@@ -288,6 +288,9 @@ dependencies {
     implementation(libs.work.runtime.ktx)
     implementation(libs.nicehttp) // HTTP Lib
 
+    // Watch Party (WebRTC P2P)
+    implementation(libs.webrtc)
+
     implementation(project(":library"))
 }
 

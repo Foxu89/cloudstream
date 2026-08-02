@@ -53,6 +53,7 @@ shimmer = "0.5.0"
 torrentserver = "7861970"
 tvprovider = "1.1.0"
 video = "1.0.0"
+webrtc = "1.0.32006"
 workRuntimeKtx = "2.11.2"
 zipline = "1.27.0"
 
@@ -133,6 +134,7 @@ shimmer = { module = "com.facebook.shimmer:shimmer", version.ref = "shimmer" }
 torrentserver = { module = "com.github.recloudstream:torrentserver", version.ref = "torrentserver" }
 tvprovider = { module = "androidx.tvprovider:tvprovider", version.ref = "tvprovider" }
 video = { module = "com.google.android.mediahome:video", version.ref = "video" }
+webrtc = { module = "org.webrtc:google-webrtc", version.ref = "webrtc" }
 work-runtime-ktx = { module = "androidx.work:work-runtime-ktx", version.ref = "workRuntimeKtx" }
 zipline = { module = "app.cash.zipline:zipline-android", version.ref = "zipline" }
 
