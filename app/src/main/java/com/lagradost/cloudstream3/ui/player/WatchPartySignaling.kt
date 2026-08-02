@@ -5,7 +5,7 @@ import com.lagradost.cloudstream3.mvvm.logError
 import kotlinx.serialization.Serializable
 
 /** Base URL of the Cloudflare Worker used as Watch Party signaling server. */
-const val WATCH_PARTY_SIGNALING_URL = "https://party-p2p.diegon7771.workers.dev/"
+const val WATCH_PARTY_SIGNALING_URL = "https://party-p2p.diegon7771.workers.dev"
 
 /** Information about the media currently playing, shared between Host and Guest. */
 @Serializable
