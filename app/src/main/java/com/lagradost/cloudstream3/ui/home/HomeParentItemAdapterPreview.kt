@@ -105,7 +105,7 @@ class HomeParentItemAdapterPreview(
             )
         }
 
-        return HeaderViewHolder(binding, viewModel, accountViewModel)
+        return HeaderViewHolder(binding, viewModel, accountViewModel, watchPartyClickCallback)
     }
 
     override fun onBindHeader(holder: ViewHolderState<Bundle>) {
@@ -132,6 +132,7 @@ class HomeParentItemAdapterPreview(
         val binding: ViewBinding,
         val viewModel: HomeViewModel,
         accountViewModel: AccountViewModel,
+        private val watchPartyClickCallback: () -> Unit = {},
     ) :
         ViewHolderState<Bundle>(binding) {
 
