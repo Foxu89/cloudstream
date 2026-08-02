@@ -1729,6 +1729,8 @@ class GeneratorPlayer : FullScreenPlayer() {
     override fun onDestroy() {
         ResultFragment.updateUI()
         currentVerifyLink?.cancel()
+        watchPartyManager?.release()
+        watchPartyManager = null
         super.onDestroy()
     }
 
@@ -2242,12 +2244,6 @@ class GeneratorPlayer : FullScreenPlayer() {
         activity?.popCurrentPage()
     }
 
-    override fun onDestroy() {
-        watchPartyManager?.release()
-        watchPartyManager = null
-        super.onDestroy()
-    }
-
     override fun onSyncEvent(event: PlayerEvent) {
         watchPartyManager?.handlePlayerEvent(event)
     }
@@ -2275,16 +2271,18 @@ class GeneratorPlayer : FullScreenPlayer() {
         if (mediaInfo.url.isBlank()) return
         val type = runCatching { ExtractorLinkType.valueOf(mediaInfo.type ?: "") }
             .getOrNull() ?: ExtractorLinkType.VIDEO
-        val link = newExtractorLink(
-            "WatchParty",
-            mediaInfo.title ?: mediaInfo.url,
-            mediaInfo.url,
+        @Suppress("DEPRECATION")
+        val link = ExtractorLink(
+            source = "WatchParty",
+            name = mediaInfo.title ?: mediaInfo.url,
+            url = mediaInfo.url,
+            referer = mediaInfo.referer ?: "",
+            quality = mediaInfo.quality,
+            headers = mediaInfo.headers,
+            extractorData = null,
             type = type,
-        ) {
-            this.referer = mediaInfo.referer ?: ""
-            this.quality = mediaInfo.quality
-            this.headers = mediaInfo.headers
-        }
+            audioTracks = emptyList(),
+        )
         val pair = link to null
         currentSelectedLink = pair
         isNextEpisode = false

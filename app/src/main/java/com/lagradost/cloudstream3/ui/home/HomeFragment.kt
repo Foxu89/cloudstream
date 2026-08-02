@@ -1018,7 +1018,8 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
     private fun handleTvBackPress(helper: BackPressedCallbackHelper.CallbackHelper) {
         // Only apply custom behavior on TV interface
         if (!isLayout(TV)) {
-            helper.runDefault()            return
+            helper.runDefault()
+            return
         }
         val currentFocus = activity?.currentFocus ?: run {
             helper.runDefault()

@@ -20,10 +20,10 @@ import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
-import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
@@ -253,14 +253,14 @@ class WatchPartyManager(
                             }
                         }
 
-                        override fun onSetFailure(e: Exception?) {
-                            logError(e)
+                        override fun onSetFailure(error: String) {
+                            logError(Exception(error))
                             onResult(false, null)
                         }
 
                         override fun onCreateSuccess(sdp: SessionDescription) {}
-                        override fun onCreateFailure(e: Exception?) {
-                            logError(e)
+                        override fun onCreateFailure(error: String) {
+                            logError(Exception(error))
                             onResult(false, null)
                         }
                     },
@@ -269,8 +269,8 @@ class WatchPartyManager(
             }
 
             override fun onSetSuccess() {}
-            override fun onSetFailure(e: Exception?) { logError(e); onResult(false, null) }
-            override fun onCreateFailure(e: Exception?) { logError(e); onResult(false, null) }
+            override fun onSetFailure(error: String) { logError(Exception(error)); onResult(false, null) }
+            override fun onCreateFailure(error: String) { logError(Exception(error)); onResult(false, null) }
         }, MediaConstraints())
     }
 
@@ -308,7 +308,7 @@ class WatchPartyManager(
                 onStatusRes?.invoke(R.string.watch_party_connecting)
                 onResult(true, res.mediaInfo)
                 val answer = SessionDescription(SessionDescription.Type.OFFER, res.sdpOffer)
-                pc.setRemoteDescription(setObserver { sdp ->
+                pc.setRemoteDescription(setObserver {
                     pc.createAnswer(object : SdpObserver {
                         override fun onCreateSuccess(answerDesc: SessionDescription) {
                             pc.setLocalDescription(
@@ -322,8 +322,8 @@ class WatchPartyManager(
                         }
 
                         override fun onSetSuccess() {}
-                        override fun onSetFailure(e: Exception?) { logError(e) }
-                        override fun onCreateFailure(e: Exception?) { logError(e) }
+                        override fun onSetFailure(error: String) { logError(Exception(error)) }
+                        override fun onCreateFailure(error: String) { logError(Exception(error)) }
                     }, MediaConstraints())
                 }, answer)
             }
@@ -333,7 +333,7 @@ class WatchPartyManager(
     private fun pollForAnswer(pin: String) {
         scope.launch {
             val start = System.currentTimeMillis()
-            while (isActive.get() && System.currentTimeMillis() - start < MAX_WAIT_ANSWER_MS) {
+            while (this@WatchPartyManager.isActive.get() && System.currentTimeMillis() - start < MAX_WAIT_ANSWER_MS) {
                 val res = WatchPartySignaling.pollAnswer(pin)
                 if (res.success && res.sdpAnswer != null) {
                     val pc = peer ?: return@launch
@@ -354,7 +354,7 @@ class WatchPartyManager(
     private fun startIceLoop(pin: String, from: String) {
         iceLoopJob?.cancel()
         iceLoopJob = scope.launch {
-            while (isActive.get()) {
+            while (this@WatchPartyManager.isActive.get()) {
                 val own = pendingIce.toList()
                 if (own.isNotEmpty()) {
                     WatchPartySignaling.addIce(pin, from, own)
@@ -395,8 +395,8 @@ class WatchPartyManager(
                 }
             }
             override fun onRenegotiationNeeded() {}
-            override fun onAddTrack(receiver: RtpReceiver, tracks: Array<out MediaStreamTrack>) {}
-            override fun onTrack(receiver: RtpReceiver, tracks: Array<out MediaStreamTrack>) {}
+            override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<MediaStream>) {}
+            override fun onTrack(transceiver: RtpTransceiver) {}
             override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {}
         })
     }
@@ -558,9 +558,9 @@ class WatchPartyManager(
 
     private fun setObserver(onSuccess: () -> Unit = {}): SdpObserver = object : SdpObserver {
         override fun onSetSuccess() { onSuccess() }
-        override fun onSetFailure(e: Exception?) { logError(e) }
+        override fun onSetFailure(error: String) { logError(Exception(error)) }
         override fun onCreateSuccess(desc: SessionDescription) {}
-        override fun onCreateFailure(e: Exception?) { logError(e) }
+        override fun onCreateFailure(error: String) { logError(Exception(error)) }
     }
 
     /** Send LEAVE_ROOM (if connected) and tear everything down. */
