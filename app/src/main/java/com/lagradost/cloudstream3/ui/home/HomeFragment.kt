@@ -691,7 +691,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
             homeMasterAdapter = HomeParentItemAdapterPreview(
                 homeViewModel, accountViewModel
-            )
+            ) { showWatchPartyJoinDialog() }
             homeMasterRecycler.setRecycledViewPool(ParentItemAdapter.sharedPool)
             homeMasterRecycler.adapter = homeMasterAdapter
 

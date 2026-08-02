@@ -336,6 +336,15 @@
     <string name="watch_party_error">Failed to create the room</string>
     <string name="watch_party_friend_left">Your friend left the room</string>
     <string name="watch_party_cancel">Cancel</string>
+    <string name="watch_party_participants">Room participants</string>
+    <string name="watch_party_host">Host</string>
+    <string name="watch_party_guest">Guest</string>
+    <string name="watch_party_you">You</string>
+    <string name="watch_party_friend">Friend</string>
+    <string name="watch_party_leave">Leave room</string>
+    <string name="watch_party_awaiting_friend">Waiting for your friend…</string>
+    <string name="watch_party_waiting_peer">Waiting for your friend to finish loading…</string>
+    <string name="watch_party_room_info">Room %1$s — Host: %2$s · Guest: %3$s</string>
     <string name="video_aspect_ratio_resize">Resize</string>
     <string name="video_source">Source</string>
     <string name="video_skip_op">Skip OP</string>

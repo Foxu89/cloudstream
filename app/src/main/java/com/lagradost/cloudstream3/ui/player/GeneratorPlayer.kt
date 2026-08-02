@@ -2315,6 +2315,29 @@ class GeneratorPlayer : FullScreenPlayer() {
         dialog.setContentView(binding.root)
         fixSystemBarsPadding(binding.root)
 
+        val inRoom = watchPartyManager?.role != null &&
+            watchPartyManager?.role != WatchPartyManager.Role.IDLE
+        if (inRoom) {
+            binding.watchPartyCreate.isGone = true
+            binding.watchPartyJoin.isGone = true
+            binding.watchPartyParticipantsHolder.isVisible = true
+            binding.watchPartyLeave.setOnClickListener {
+                watchPartyManager?.release()
+                dialog.dismissSafe(activity)
+            }
+            val ticker = object : Runnable {
+                override fun run() {
+                    if (!dialog.isShowing) return
+                    updateParticipants(binding)
+                    binding.watchPartyParticipantsHolder.postDelayed(this, 1_000)
+                }
+            }
+            binding.watchPartyParticipantsHolder.post(ticker)
+            updateParticipants(binding)
+            dialog.show()
+            return
+        }
+
         binding.watchPartyCreate.setOnClickListener {
             binding.watchPartyCreate.isEnabled = false
             binding.watchPartyProgress.isVisible = true
@@ -2368,6 +2391,33 @@ class GeneratorPlayer : FullScreenPlayer() {
         dialog.show()
     }
 
+    private fun updateParticipants(binding: WatchPartyDialogBinding) {
+        val manager = watchPartyManager ?: return
+        val ctx = context ?: return
+        val isHost = manager.role == WatchPartyManager.Role.HOST
+        val connected = manager.isConnected
+        val you = ctx.getString(R.string.watch_party_you)
+        val friend = ctx.getString(R.string.watch_party_friend)
+        val hostLabel = ctx.getString(R.string.watch_party_host)
+        val guestLabel = ctx.getString(R.string.watch_party_guest)
+        val status = if (connected) {
+            ctx.getString(R.string.watch_party_connected)
+        } else {
+            ctx.getString(R.string.watch_party_awaiting_friend)
+        }
+        binding.watchPartyParticipantsHost.text =
+            "$hostLabel — ${if (isHost) you else friend}: $status"
+        binding.watchPartyParticipantsGuest.text =
+            "$guestLabel — ${if (isHost) friend else you}: $status"
+        if (isHost) {
+            manager.currentPin?.let { pin ->
+                binding.watchPartyParticipantsPin.text =
+                    ctx.getString(R.string.watch_party_your_pin, pin)
+                binding.watchPartyParticipantsPin.isVisible = true
+            }
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putInt("index", viewModel.episodeIndex)
         super.onSaveInstanceState(outState)
@@ -2408,6 +2458,9 @@ class GeneratorPlayer : FullScreenPlayer() {
                 onStatusRes = { res -> showToast(res, Toast.LENGTH_SHORT) },
                 onChangeSource = { mediaInfo -> loadWatchPartyMediaInfo(mediaInfo) },
                 onPeerConnected = { _ -> },
+                onSyncGateChanged = { gated ->
+                    playerBinding?.playerWatchPartySyncOverlay?.isVisible = gated
+                },
             )
         }
 

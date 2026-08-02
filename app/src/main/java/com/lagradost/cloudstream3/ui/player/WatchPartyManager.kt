@@ -110,6 +110,9 @@ class WatchPartyManager(
     /** Called when the peer connects / disconnects. */
     var onPeerConnected: ((Boolean) -> Unit)? = null
 
+    /** Called when a playback sync gate opens/closes (used to show/hide the waiting overlay). */
+    var onSyncGateChanged: ((Boolean) -> Unit)? = null
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -127,6 +130,13 @@ class WatchPartyManager(
     @Volatile
     private var lastRemoteCommandMs = 0L
 
+    // Double-check sync gate: after a SEEK both players pause and only resume when both are ready.
+    private var gateActive = false
+    private var isLocalReady = false
+    private var isRemoteReady = false
+    private var pendingResumePlaying = false
+    private var bufferingSent = false
+
     val isConnected: Boolean
         get() = channel?.state() == DataChannel.State.OPEN
 
@@ -140,12 +150,14 @@ class WatchPartyManager(
         onStatusRes: ((Int) -> Unit)? = null,
         onChangeSource: ((MediaInfo) -> Unit)? = null,
         onPeerConnected: ((Boolean) -> Unit)? = null,
+        onSyncGateChanged: ((Boolean) -> Unit)? = null,
     ) {
         this.player = player
         this.onStatusText = onStatusText
         this.onStatusRes = onStatusRes
         this.onChangeSource = onChangeSource
         this.onPeerConnected = onPeerConnected
+        this.onSyncGateChanged = onSyncGateChanged
         if (isGuest) {
             playerReady = false
             syncPendingForLoad = true
@@ -176,15 +188,127 @@ class WatchPartyManager(
     /** Called by the host fragment for every player event (with source preserved). */
     fun handlePlayerEvent(event: PlayerEvent) {
         if (role == Role.IDLE || !isConnected) return
+        // Playback status is local state, must be handled before the anti-echo window.
+        if (event is StatusEvent) {
+            handleStatus(event)
+            return
+        }
         if (System.currentTimeMillis() - lastRemoteCommandMs < REMOTE_ECHO_WINDOW_MS) return
         when (event) {
-            is PlayEvent -> if (event.source == PlayerEventSource.UI) send("PLAY")
-            is PauseEvent -> if (event.source == PlayerEventSource.UI) send("PAUSE")
+            is PlayEvent -> {
+                // While gated, a stray play (e.g. the scrubber auto-resume) must not start playback.
+                if (gateActive && event.source != PlayerEventSource.Sync) {
+                    player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync)
+                }
+                if (event.source == PlayerEventSource.UI) {
+                    if (gateActive) cancelGate()
+                    send("PLAY")
+                }
+            }
+            is PauseEvent -> if (event.source == PlayerEventSource.UI) {
+                if (gateActive) cancelGate()
+                send("PAUSE")
+            }
             is PositionEvent -> if (event.source == PlayerEventSource.UI && event.toMs >= 0L) {
-                send("SEEK", position = event.toMs)
+                startGate()
+                send(
+                    WatchPartyMessage(
+                        type = "SEEK",
+                        position = event.toMs,
+                        playing = pendingResumePlaying,
+                    )
+                )
             }
             else -> Unit
         }
+    }
+
+    /** Handles the local player buffering/ready transitions while a sync gate is active. */
+    private fun handleStatus(event: StatusEvent) {
+        if (!gateActive) return
+        when (event.isPlaying) {
+            CSPlayerLoading.IsBuffering -> {
+                if (!bufferingSent) {
+                    bufferingSent = true
+                    send("BUFFERING")
+                }
+            }
+            CSPlayerLoading.IsPlaying, CSPlayerLoading.IsPaused -> {
+                if (bufferingSent && !isLocalReady) {
+                    isLocalReady = true
+                    send("READY")
+                    checkAndResume()
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    /** Called when the (local) user seeks: pause and wait for both peers to be ready. */
+    private fun startGate() {
+        gateActive = true
+        isLocalReady = false
+        isRemoteReady = false
+        bufferingSent = false
+        pendingResumePlaying = player?.getIsPlaying() == true
+        player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync)
+        notifyGate()
+        scheduleGateTimers()
+    }
+
+    /** Called when a remote SEEK is applied: seek, pause and wait for both peers. */
+    private fun startGateFromRemote(playing: Boolean) {
+        gateActive = true
+        isLocalReady = false
+        isRemoteReady = false
+        bufferingSent = false
+        pendingResumePlaying = playing
+        notifyGate()
+        scheduleGateTimers()
+    }
+
+    private fun checkAndResume() {
+        if (!gateActive || !isLocalReady || !isRemoteReady) return
+        gateActive = false
+        isLocalReady = false
+        isRemoteReady = false
+        notifyGate()
+        if (pendingResumePlaying) {
+            player?.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Sync)
+        } else {
+            player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync)
+        }
+    }
+
+    private fun cancelGate() {
+        if (!gateActive) return
+        gateActive = false
+        isLocalReady = false
+        isRemoteReady = false
+        notifyGate()
+    }
+
+    private fun notifyGate() {
+        mainHandler.post { onSyncGateChanged?.invoke(gateActive) }
+    }
+
+    private fun scheduleGateTimers() {
+        // No buffering status within 500ms means the seek completed instantly (already buffered).
+        mainHandler.postDelayed({
+            if (!gateActive || isLocalReady) return@postDelayed
+            if (!bufferingSent) {
+                isLocalReady = true
+                send("READY")
+            }
+            checkAndResume()
+        }, 500)
+        // Absolute safety: never leave both players stuck paused waiting on a lost message.
+        mainHandler.postDelayed({
+            if (!gateActive) return@postDelayed
+            isLocalReady = true
+            isRemoteReady = true
+            checkAndResume()
+        }, 3_000)
     }
 
     /** Called by the host fragment when the (host) user changes source/mirror/episode. */
@@ -466,10 +590,35 @@ class WatchPartyManager(
                 applyPendingSync()
             }
 
-            "PLAY" -> applyRemote { player?.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Sync) }
-            "PAUSE" -> applyRemote { player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync) }
-            "SEEK" -> msg.position?.let { pos ->
-                applyRemote { player?.seekTo(pos, PlayerEventSource.Sync) }
+            "PLAY" -> {
+                if (gateActive) cancelGate()
+                applyRemote { player?.handleEvent(CSPlayerEvent.Play, PlayerEventSource.Sync) }
+            }
+
+            "PAUSE" -> {
+                if (gateActive) cancelGate()
+                applyRemote { player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync) }
+            }
+
+            "SEEK" -> {
+                msg.position?.let { pos ->
+                    applyRemote {
+                        player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync)
+                        player?.seekTo(pos, PlayerEventSource.Sync)
+                    }
+                }
+                startGateFromRemote(msg.playing == true)
+                send("BUFFERING")
+            }
+
+            "BUFFERING" -> {
+                isRemoteReady = false
+                applyRemote { player?.handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Sync) }
+            }
+
+            "READY" -> {
+                isRemoteReady = true
+                checkAndResume()
             }
 
             "CHANGE_SOURCE" -> {
@@ -573,6 +722,10 @@ class WatchPartyManager(
 
     private fun releaseInternal() {
         isActive.set(false)
+        gateActive = false
+        isLocalReady = false
+        isRemoteReady = false
+        notifyGate()
         iceLoopJob?.cancel()
         iceLoopJob = null
         scope.cancel()
