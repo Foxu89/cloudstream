@@ -2,7 +2,6 @@ package com.lagradost.cloudstream3.ui.home
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.Dialog
 import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
@@ -19,6 +18,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.appcompat.app.AlertDialog
 import androidx.core.net.toUri
+import androidx.core.view.doOnLayout
 import androidx.core.view.isGone
 import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
@@ -31,7 +31,9 @@ import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.chip.Chip
 import com.lagradost.api.Log
+import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.APIHolder.apis
+import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.AllLanguagesName
 import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.MainAPI
@@ -42,7 +44,6 @@ import com.lagradost.cloudstream3.databinding.FragmentHomeBinding
 import com.lagradost.cloudstream3.databinding.HomeEpisodesExpandedBinding
 import com.lagradost.cloudstream3.databinding.HomeSelectMainpageBinding
 import com.lagradost.cloudstream3.databinding.TvtypesChipsBinding
-import com.lagradost.cloudstream3.databinding.WatchPartyDialogBinding
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.observe
@@ -53,11 +54,6 @@ import com.lagradost.cloudstream3.ui.APIRepository.Companion.randomApi
 import com.lagradost.cloudstream3.ui.BaseFragment
 import com.lagradost.cloudstream3.ui.account.AccountHelper.showAccountSelectLinear
 import com.lagradost.cloudstream3.ui.account.AccountViewModel
-import com.lagradost.cloudstream3.ui.player.BasicLink
-import com.lagradost.cloudstream3.ui.player.GeneratorPlayer
-import com.lagradost.cloudstream3.ui.player.LinkGenerator
-import com.lagradost.cloudstream3.ui.player.MediaInfo
-import com.lagradost.cloudstream3.ui.player.WatchPartyManager
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_LOAD
 import com.lagradost.cloudstream3.ui.search.SEARCH_ACTION_PLAY_FILE
 import com.lagradost.cloudstream3.ui.search.SearchAdapter
@@ -73,6 +69,7 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.getApiProviderLangSettin
 import com.lagradost.cloudstream3.utils.AppContextUtils.isNetworkAvailable
 import com.lagradost.cloudstream3.utils.AppContextUtils.isRecyclerScrollable
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadSearchResult
+import com.lagradost.cloudstream3.utils.AppContextUtils.openBrowser
 import com.lagradost.cloudstream3.utils.AppContextUtils.ownHide
 import com.lagradost.cloudstream3.utils.AppContextUtils.ownShow
 import com.lagradost.cloudstream3.utils.AppContextUtils.setDefaultFocus
@@ -115,6 +112,14 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
         )
 
         val errorProfilePic = errorProfilePics.random()
+
+        fun Context.getDisplayName(apiName: String?): String? {
+            return when (apiName) {
+                noneApi.name -> getString(R.string.none)
+                randomApi.name -> getString(R.string.home_random)
+                else -> apiName
+            }
+        }
 
         //fun Activity.loadHomepageList(
         //    item: HomePageList,
@@ -509,8 +514,10 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         addAll(remainingApis)
                     }
 
-                    val names =
-                        currentValidApis.map { if (isMultiLang) "${getFlagFromIso(it.lang)?.plus(" ") ?: ""}${it.name}" else it.name }
+                    val names = currentValidApis.map {
+                        val displayName = getDisplayName(it.name)
+                        if (isMultiLang) "${getFlagFromIso(it.lang)?.plus(" ") ?: ""}$displayName" else displayName
+                    }
                     val index = currentValidApis.map { it.name }.indexOf(currentApiName)
                     listView?.setItemChecked(index, true)
                     arrayAdapter.addAll(names)
@@ -685,13 +692,10 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homeSwitchAccount.setOnClickListener {
                 activity?.showAccountSelectLinear()
             }
-            homeWatchParty.setOnClickListener {
-                showWatchPartyJoinDialog()
-            }
 
             homeMasterAdapter = HomeParentItemAdapterPreview(
                 homeViewModel, accountViewModel
-            ) { showWatchPartyJoinDialog() }
+            )
             homeMasterRecycler.setRecycledViewPool(ParentItemAdapter.sharedPool)
             homeMasterRecycler.adapter = homeMasterAdapter
 
@@ -709,6 +713,21 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
             homePreviewSearchButton.setOnClickListener { _ ->
                 // Open blank screen.
                 homeViewModel.queryTextSubmit("")
+            }
+
+            homePreviewSettingsButton.setOnClickListener { view ->
+                val apiName = homeViewModel.apiName.value
+                val plugin = APIHolder.getApiFromNameNull(apiName)
+                    ?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
+                val openSettings = plugin?.openSettings
+                if (openSettings != null) {
+                    try {
+                        val activityContext = view.context.getActivity() ?: view.context
+                        openSettings.invoke(activityContext)
+                    } catch (e: Throwable) {
+                        logError(e)
+                    }
+                }
             }
 
             // Load value for toggling Tv layout real time clock. Hide by default at startup
@@ -781,8 +800,11 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         }
                     }
                     super.onScrolled(recyclerView, dx, dy)
+                    updateTvRailFocus()
                 }
             })
+
+            homeMasterRecycler.doOnLayout { updateTvRailFocus() }
 
         }
 
@@ -800,9 +822,10 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
         observe(homeViewModel.apiName) { apiName ->
             currentApiName = apiName
+            val displayApiName = context?.getDisplayName(apiName) ?: apiName
             binding.apply {
-                homeApiFab.text = apiName
-                homeChangeApi.text = apiName
+                homeApiFab.text = displayApiName
+                homeChangeApi.text = displayApiName
                 homePreviewReloadProvider.isGone = (apiName == noneApi.name)
                 homePreviewSearchButton.isGone = (apiName == noneApi.name)
             }
@@ -810,6 +833,12 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
 
         observe(homeViewModel.page) { data ->
             binding.apply {
+                if (isLayout(TV or EMULATOR)) {
+                    val plugin = APIHolder.getApiFromNameNull(homeViewModel.apiName.value)
+                        ?.sourcePlugin?.let { PluginManager.plugins[it] } as? Plugin
+                    homePreviewSettingsButton.isGone = plugin?.openSettings == null
+                }
+                
                 when (data) {
                     is Resource.Success -> {
                         val d = data.value
@@ -825,6 +854,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                         homeLoadingError.isVisible = false
                         homeMasterRecycler.isVisible = true
                         homeLoadingShimmer.stopShimmer()
+
                         //home_loaded?.isVisible = true
                         if (toggleRandomButton) {
                             val distinct = d.values
@@ -845,26 +875,16 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                             homeRandomButtonTv.isGone = true
                         }
                     }
-
+                    //Open browser directly, without a menu.
                     is Resource.Failure -> {
                         homeLoadingShimmer.stopShimmer()
                         homeReloadConnectionerror.setOnClickListener(apiChangeClickListener)
-                        homeReloadConnectionOpenInBrowser.setOnClickListener { view ->
-                            val validAPIs = apis//.filter { api -> api.hasMainPage }
-
-                            view.popupMenuNoIconsAndNoStringRes(validAPIs.mapIndexed { index, api ->
-                                Pair(
-                                    index,
-                                    api.name
-                                )
-                            }) {
-                                try {
-                                    val i = Intent(Intent.ACTION_VIEW)
-                                    i.data = validAPIs[itemId].mainUrl.toUri()
-                                    startActivity(i)
-                                } catch (e: Exception) {
-                                    logError(e)
-                                }
+                        homeReloadConnectionOpenInBrowser.setOnClickListener {
+                            val currentApi = currentApiName?.let { getApiFromNameNull(it) }
+                                ?: homeViewModel.apiName.value?.let { getApiFromNameNull(it) }
+                            val mainUrl = currentApi?.mainUrl
+                            if (!mainUrl.isNullOrBlank()) {
+                                context?.openBrowser(mainUrl)
                             }
                         }
 
@@ -959,60 +979,27 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
         }*/
     }
 
-    private fun showWatchPartyJoinDialog() {
-        val ctx = context ?: return
-        val dialog = Dialog(ctx, R.style.DialogFullscreenPlayer)
-        val binding = WatchPartyDialogBinding.inflate(LayoutInflater.from(ctx), null, false)
-        dialog.setContentView(binding.root)
-        fixSystemBarsPadding(binding.root)
-
-        binding.watchPartyCreate.isGone = true
-        binding.watchPartyJoin.isGone = true
-        binding.watchPartyJoinHolder.isVisible = true
-
-        binding.watchPartyJoinSubmit.setOnClickListener {
-            val pin = binding.watchPartyPinInput.text?.toString()?.trim() ?: ""
-            if (pin.isEmpty()) return@setOnClickListener
-            binding.watchPartyJoinSubmit.isEnabled = false
-            binding.watchPartyProgress.isVisible = true
-            binding.watchPartyStatus.text = ctx.getString(R.string.watch_party_connecting)
-
-            val manager = WatchPartyManager(ctx.applicationContext)
-            manager.bind(
-                player = null,
-                onStatusText = {},
-                onStatusRes = { res -> showToast(res, Toast.LENGTH_SHORT) },
-                onChangeSource = null,
-                onPeerConnected = null,
-            )
-            manager.joinRoom(pin) { success, mediaInfo ->
-                binding.watchPartyJoinSubmit.isEnabled = true
-                binding.watchPartyProgress.isVisible = false
-                if (success && mediaInfo != null) {
-                    WatchPartyManager.pendingGuestSession = manager
-                    dialog.dismissSafe(activity)
-                    openPlayerForMediaInfo(mediaInfo)
-                } else {
-                    binding.watchPartyStatus.text =
-                        ctx.getString(R.string.watch_party_room_not_found)
-                }
-            }
+    private fun updateTvRailFocus() {
+        if (!isLayout(TV or EMULATOR)) return
+        // home_api_holder is glued to the header row's top by the mirror logic in
+        // the scroll listener above. Only target the provider button while the
+        // holder is actually on screen; once the header scrolls off (y < 0) let
+        // the rail fall back to default focus search so RIGHT enters content rows
+        val holder = binding?.homeApiHolder
+        val target =
+            if (holder != null && holder.isVisible && holder.y >= 0f) R.id.home_change_api
+            else View.NO_ID
+        val rail = activity?.findViewById<View>(R.id.nav_rail_view) ?: return
+        rail.nextFocusRightId = target
+        for (focusView in arrayOf(
+            R.id.navigation_downloads,
+            R.id.navigation_home,
+            R.id.navigation_search,
+            R.id.navigation_library,
+            R.id.navigation_settings,
+        )) {
+            rail.findViewById<View>(focusView)?.nextFocusRightId = target
         }
-
-        binding.watchPartyCancel.setOnClickListener { dialog.dismissSafe(activity) }
-        dialog.show()
-    }
-
-    private fun openPlayerForMediaInfo(mediaInfo: MediaInfo) {
-        val url = mediaInfo.url
-        if (url.isBlank()) return
-        val generator = LinkGenerator(
-            listOf(BasicLink(url, mediaInfo.title)),
-            extract = false,
-            id = url.hashCode(),
-        )
-        val args = GeneratorPlayer.newInstance(generator, 0)
-        activity?.navigate(R.id.global_to_navigation_player, args)
     }
 
     private fun handleTvBackPress(helper: BackPressedCallbackHelper.CallbackHelper) {

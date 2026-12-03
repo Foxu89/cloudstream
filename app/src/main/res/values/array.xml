@@ -24,6 +24,7 @@
         <item>Quad9</item>
         <item>DNS.SB</item>
         <item>Canadian Shield</item>
+        <item>@string/custom</item>
     </array>
     <array name="dns_pref_values">
         <item>0</item>
@@ -35,6 +36,7 @@
         <item>6</item>
         <item>7</item>
         <item>8</item>
+        <item>9</item>
     </array>
 
     <array name="apk_installer_pref">
@@ -233,6 +235,7 @@
         <item>@string/automatic</item>
         <item>HW+SW</item>
         <item>SW+HW</item>
+        <item>HW+</item>
         <item>HW</item>
     </array>
 
@@ -240,6 +243,7 @@
         <item>-1</item> <!-- Auto-->
         <item>0</item>  <!-- HW+SW, aka on but prefer hw -->
         <item>2</item>  <!-- SW+HW, aka on but prefer sw -->
+        <item>3</item>  <!-- HW+, aka audio sw -->
         <item>1</item>  <!-- HW, aka off -->
     </array>
 

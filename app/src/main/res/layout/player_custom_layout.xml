@@ -7,22 +7,6 @@
     android:orientation="vertical"
     tools:orientation="vertical">
 
-    <TextView
-        android:id="@+id/player_watch_party_sync_overlay"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="120dp"
-        android:background="#99000000"
-        android:paddingHorizontal="20dp"
-        android:paddingVertical="10dp"
-        android:text="@string/watch_party_waiting_peer"
-        android:textColor="@color/white"
-        android:textSize="15sp"
-        android:textStyle="bold"
-        android:visibility="gone"
-        tools:visibility="gone" />
-
     <FrameLayout
         android:id="@+id/player_metadata_scrim"
         android:layout_width="640dp"
@@ -943,19 +927,18 @@
                                 android:layout_height="40dp"
 
                                 android:nextFocusLeft="@id/player_sources_btt"
-                                android:nextFocusRight="@id/player_watch_party_btt"
+                                android:nextFocusRight="@id/player_compressor_btt"
                                 android:text="@string/tracks"
                                 app:icon="@drawable/ic_baseline_equalizer_24" />
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/player_watch_party_btt"
+                                android:id="@+id/player_compressor_btt"
                                 style="@style/VideoButton"
                                 android:layout_height="40dp"
-
                                 android:nextFocusLeft="@id/player_tracks_btt"
                                 android:nextFocusRight="@id/player_skip_op"
-                                android:text="@string/watch_party"
-                                app:icon="@drawable/ic_baseline_groups_24" />
+                                android:text="@string/compressor"
+                                app:icon="@drawable/ic_compressor_24" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/player_skip_op"
