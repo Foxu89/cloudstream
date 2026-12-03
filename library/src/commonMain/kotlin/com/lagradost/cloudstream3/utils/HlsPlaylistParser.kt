@@ -1336,7 +1336,9 @@ object HlsPlaylistParser {
 
         /** The name of the rendition. */
         val name: String
-    )
+    ) {
+        val isDefault: Boolean get() = format.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0
+    }
 
     data class HlsMultivariantPlaylist(
         /** The base url. Used to resolve relative paths. */

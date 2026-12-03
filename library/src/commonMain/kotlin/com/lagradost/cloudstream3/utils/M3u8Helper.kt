@@ -41,6 +41,8 @@ class M3u8Helper {
 object M3u8Helper2 {
     private val TAG = "M3u8Helper"
 
+    private const val AES_KEY_SIZE = 16
+
     private val aesCbc = CryptographyProvider.Default.get(AES.CBC)
 
     suspend fun generateM3u8(
@@ -72,9 +74,6 @@ object M3u8Helper2 {
             }
     }
 
-    private val ENCRYPTION_DETECTION_REGEX = Regex("#EXT-X-KEY:METHOD=([^,]+),")
-    private val ENCRYPTION_URL_IV_REGEX =
-        Regex("#EXT-X-KEY:METHOD=([^,]+),URI=\"([^\"]+)\"(?:,IV=(.*))?")
     private val QUALITY_REGEX =
         Regex("""#EXT-X-STREAM-INF:(?:(?:.*?(?:RESOLUTION=\d+x(\d+)).*?\s+(.*))|(?:.*?\s+(.*)))""")
     private val TS_EXTENSION_REGEX =
@@ -99,16 +98,19 @@ object M3u8Helper2 {
         return toBytes16Big(index + 1)
     }
 
-    @OptIn(DelicateCryptographyApi::class)
     fun getDecrypted(
         secretKey: ByteArray,
         data: ByteArray,
         iv: ByteArray = byteArrayOf(),
         index: Int,
     ): ByteArray {
-        val ivKey = if (iv.isEmpty()) defaultIv(index) else iv
+        return decrypt(secretKey, data, if (iv.isEmpty()) defaultIv(index) else iv)
+    }
+
+    @OptIn(DelicateCryptographyApi::class)
+    private fun decrypt(secretKey: ByteArray, data: ByteArray, iv: ByteArray): ByteArray {
         val aesKey = aesCbc.keyDecoder().decodeFromByteArrayBlocking(AES.Key.Format.RAW, secretKey)
-        return aesKey.cipher(padding = true).decryptWithIvBlocking(ivKey, data)
+        return aesKey.cipher(padding = true).decryptWithIvBlocking(iv, data)
     }
 
     private fun getParentLink(url: String): String {
@@ -174,21 +176,28 @@ object M3u8Helper2 {
         return list
     }
 
+    class SegmentEncryption(
+        val key: ByteArray,
+        val iv: ByteArray,
+    )
+
     data class TsLink(
         val url: String,
         val time: Double?,
+        val byteRange: LongRange? = null,
+        val encryption: SegmentEncryption? = null,
     )
 
     data class LazyHlsDownloadData(
-        private val encryptionData: ByteArray,
-        private val encryptionIv: ByteArray,
-        val isEncrypted: Boolean,
         val allTsLinks: List<TsLink>,
         val relativeUrl: String,
         val headers: Map<String, String>,
+        val initSegment: TsLink? = null,
     ) {
 
         val size get() = allTsLinks.size
+
+        val isEncrypted get() = allTsLinks.any { it.encryption != null }
 
         suspend fun resolveLinkWhileSafe(
             index: Int,
@@ -235,9 +244,21 @@ object M3u8Helper2 {
         @Throws
         suspend fun resolveLink(index: Int): ByteArray {
             if (index < 0 || index >= size) throw IllegalArgumentException("index must be in the bounds of the ts")
-            val ts = allTsLinks[index]
+            return resolve(allTsLinks[index])
+        }
 
-            val tsResponse = app.get(ts.url, headers = headers, verify = false)
+        @Throws
+        suspend fun resolveInitSegment(): ByteArray? = initSegment?.let { resolve(it) }
+
+        private suspend fun resolve(ts: TsLink): ByteArray {
+            val range = ts.byteRange
+            val requestHeaders = if (range == null) {
+                headers
+            } else {
+                headers + ("Range" to "bytes=${range.first}-${range.last}")
+            }
+
+            val tsResponse = app.get(ts.url, headers = requestHeaders, verify = false)
             val body = tsResponse.body
             val tsData = body.bytes()
             body.close()
@@ -247,12 +268,61 @@ object M3u8Helper2 {
             // looks like ASCII
             if (tsData.size < 128 && tsData.all { it >= 0 }) throw ErrorLoadingException("ASCII found instead of data")
 
-            return if (isEncrypted) {
-                getDecrypted(encryptionData, tsData, encryptionIv, index)
-            } else {
-                tsData
+            if (range != null && tsData.size.toLong() != range.last - range.first + 1) {
+                throw ErrorLoadingException("Byte range was not honored")
             }
+
+            return ts.encryption?.let { decrypt(it.key, tsData, it.iv) } ?: tsData
         }
+    }
+
+    // Sort by pixels, while this normally is a bad idea if one is -1,
+    // in the m3u8 parsing must contains both or neither, so NO_VALUE => 1
+    // Tie break on averageBitrate
+    private fun List<HlsPlaylistParser.Variant>.pick(selectBest: Boolean): HlsPlaylistParser.Variant {
+        val score = { variant: HlsPlaylistParser.Variant ->
+            (variant.format.width * variant.format.height).toLong() * 1000L + variant.format.averageBitrate.toLong()
+        }
+        return if (selectBest) maxBy(score) else minBy(score)
+    }
+
+    class HlsTracks(
+        val video: LazyHlsDownloadData,
+        val audio: LazyHlsDownloadData?,
+    )
+
+    /** Like [hslLazy], but keeps the audio as its own track when the best video has none inside it */
+    @Throws
+    suspend fun hslLazyTracks(
+        playlistStream: M3u8Helper.M3u8Stream,
+        selectBest: Boolean = true,
+    ): HlsTracks {
+        val playlistResponse =
+            app.get(playlistStream.streamUrl, headers = playlistStream.headers, verify = false).text
+
+        val parsed = HlsPlaylistParser.parse(playlistStream.streamUrl, playlistResponse)
+            ?: return HlsTracks(hslLazy(playlistStream, selectBest, requireAudio = false), null)
+
+        val variant = parsed.variants
+            .filter { !it.isTrickPlay() }
+            .ifEmpty { throw IllegalStateException("M3u8 contains no video") }
+            .pick(selectBest)
+
+        val renditions = parsed.audios.filter { it.groupId == variant.audioGroupId }
+        val audio = renditions.firstOrNull { it.isDefault } ?: renditions.firstOrNull()
+
+        fun streamOf(url: String, quality: Int? = null) =
+            M3u8Helper.M3u8Stream(url, quality, playlistStream.headers)
+
+        val quality = variant.format.height
+        return HlsTracks(
+            video = hslLazy(
+                streamOf(variant.url.toString(), if (quality > 0) quality else null),
+                selectBest,
+                requireAudio = false,
+            ),
+            audio = audio?.url?.let { hslLazy(streamOf(it.toString()), selectBest, requireAudio = false) },
+        )
     }
 
     @Throws
@@ -296,14 +366,7 @@ object M3u8Helper2 {
 
             // M3u8 can also include different camera angles (parsed.videos) for the same quality
             // but here the default is used
-            val bestVideo = if (selectBest) {
-                // Sort by pixels, while this normally is a bad idea if one is -1,
-                // in the m3u8 parsing must contains both or neither, so NO_VALUE => 1
-                // Tie break on averageBitrate
-                variants.maxBy { (it.format.width * it.format.height).toLong() * 1000L + it.format.averageBitrate.toLong() }
-            } else {
-                variants.minBy { (it.format.width * it.format.height).toLong() * 1000L + it.format.averageBitrate.toLong() }
-            }
+            val bestVideo = variants.pick(selectBest)
 
             val quality = bestVideo.format.height
             return hslLazy(
@@ -319,44 +382,36 @@ object M3u8Helper2 {
         }
 
         // This is already a "Media Segments" file
+        val playlist = HlsMediaPlaylistParser.parse(playlistResponse)
+        if (playlist.segments.isEmpty()) throw IllegalStateException("M3u8 must contains TS files")
 
-        // Encryption, this is because crunchy uses it
-        var encryptionIv = byteArrayOf()
-        var encryptionData = byteArrayOf()
+        val keys = mutableMapOf<String, ByteArray>()
+        suspend fun toTsLink(segment: HlsMediaPlaylistParser.Segment): TsLink {
+            val encryption = segment.key?.let { key ->
+                val keyUrl = resolveUrl(playlistStream.streamUrl, key.uri)
+                val secretKey = keys.getOrPut(keyUrl) {
+                    val body = app.get(keyUrl, headers = playlistStream.headers, verify = false).body
+                    val bytes = body.bytes()
+                    body.close()
+                    if (bytes.size != AES_KEY_SIZE) throw ErrorLoadingException("Invalid encryption key")
+                    bytes
+                }
+                SegmentEncryption(secretKey, key.iv ?: HlsMediaPlaylistParser.sequenceIv(segment.sequence))
+            }
 
-        val match = ENCRYPTION_URL_IV_REGEX.find(playlistResponse)?.groupValues
-        val encryptionState: Boolean
-
-        if (!match.isNullOrEmpty()) {
-            encryptionState = true
-            val encryptionUrl = resolveUrl(playlistStream.streamUrl, match[2])
-
-            encryptionIv = match[3].encodeToByteArray()
-            val encryptionKeyResponse =
-                app.get(encryptionUrl, headers = playlistStream.headers, verify = false)
-            val body = encryptionKeyResponse.body
-            encryptionData = body.bytes()
-            body.close()
-        } else {
-            encryptionState = false
+            return TsLink(
+                url = resolveUrl(playlistStream.streamUrl, segment.uri),
+                time = segment.duration,
+                byteRange = segment.byteRange,
+                encryption = encryption,
+            )
         }
 
-        val relativeUrl = getParentLink(playlistStream.streamUrl)
-        val allTsList = TS_EXTENSION_REGEX.findAll(playlistResponse + "\n").map { ts ->
-            val time = ts.groupValues[1]
-            val url = resolveUrl(playlistStream.streamUrl, ts.groupValues[3].trim())
-            TsLink(url = url, time = time.toDoubleOrNull())
-        }.toList()
-
-        if (allTsList.isEmpty()) throw IllegalStateException("M3u8 must contains TS files")
-
         return LazyHlsDownloadData(
-            encryptionData = encryptionData,
-            encryptionIv = encryptionIv,
-            isEncrypted = encryptionState,
-            allTsLinks = allTsList,
-            relativeUrl = relativeUrl,
-            headers = playlistStream.headers
+            allTsLinks = playlist.segments.map { toTsLink(it) },
+            relativeUrl = getParentLink(playlistStream.streamUrl),
+            headers = playlistStream.headers,
+            initSegment = playlist.initSegment?.let { toTsLink(it) },
         )
     }
 }

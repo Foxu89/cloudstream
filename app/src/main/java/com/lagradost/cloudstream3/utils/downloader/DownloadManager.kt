@@ -92,6 +92,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -102,6 +103,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 
@@ -1320,7 +1322,7 @@ object VideoDownloadManager {
             if (baseFile == null) return@withContext DownloadStatus.BadConfig
 
             val displayName = getDisplayName(name, extension)
-            val stream =
+            var stream =
                 setupStream(baseFile, name, folder, extension, startAt > 0)
 
             if (!stream.resume) startAt = 0
@@ -1349,16 +1351,26 @@ object VideoDownloadManager {
                 )
             )
 
-            val items = M3u8Helper2.hslLazy(m3u8, selectBest = true, requireAudio = true)
+            val tracks = M3u8Helper2.hslLazyTracks(m3u8, selectBest = true)
+            val items = tracks.video
+            val audioItems = tracks.audio
 
-            metadata.hlsTotal = items.size
+            // The audio is muxed in at the end, so a partial file can not be resumed
+            if (audioItems != null && stream.resume) {
+                fileStream.closeQuietly()
+                stream.delete()
+                stream = setupStream(baseFile, name, folder, extension, false)
+                fileStream = stream.open()
+                startAt = 0
+                metadata.setResumeLength(0)
+                metadata.hlsProgress = 0
+                metadata.hlsWrittenProgress = 0
+            }
+
+            metadata.hlsTotal = items.size + (audioItems?.size ?: 0)
             metadata.type = DownloadType.IsDownloading
 
-            val currentMutex = Mutex()
-            val current = (startAt until items.size).iterator()
-
             val fileMutex = Mutex()
-            val pendingData: HashMap<Int, ByteArray> = hashMapOf()
 
             val fileChecker = launch(Dispatchers.IO) {
                 while (isActive) {
@@ -1373,101 +1385,23 @@ object VideoDownloadManager {
                 }
             }
 
-            // see @downloadexplanation for explanation of this download strategy,
-            // this keeps all jobs working at all times,
-            // does several connections in parallel instead of a regular for loop to improve
-            // download speed
-            val jobs = (0 until parallelConnections).map {
-                launch(Dispatchers.IO) {
-                    while (true) {
-                        if (!isActive) return@launch
-
-                        var isTooFarAhead = false
-                        fileMutex.withLock {
-                            if (metadata.type == DownloadType.IsStopped
-                                || metadata.type == DownloadType.IsFailed
-                            ) return@launch
-
-                            // Limit RAM usage by throttling if too much data is downloaded but not yet written to disk
-                            // 50MB limit
-                            if (metadata.bytesDownloaded - metadata.bytesWritten > 50_000_000) {
-                                isTooFarAhead = true
-                            }
-                        }
-
-                        if (isTooFarAhead) {
-                            delay(500)
-                            continue
-                        }
-
-                        // mutex just in case, we never want this to fail due to multithreading
-                        val index = currentMutex.withLock {
-                            if (!current.hasNext()) return@launch
-                            current.nextInt()
-                        }
-
-                        // in case something has gone wrong set to failed if the fail is not caused by
-                        // user cancellation
-                        val bytes = items.resolveLinkSafe(index) ?: run {
-                            fileMutex.withLock {
-                                if (metadata.type != DownloadType.IsStopped) {
-                                    metadata.type = DownloadType.IsFailed
-                                }
-                            }
-                            return@launch
-                        }
-
-                        fileMutex.withLock {
-                            try {
-                                // user pause
-                                while (metadata.type == DownloadType.IsPaused) delay(100)
-                                // if stopped then break to delete
-                                if (metadata.type == DownloadType.IsStopped || metadata.type == DownloadType.IsFailed || !isActive) return@launch
-
-                                val segmentLength = bytes.size.toLong()
-                                // send notification, no matter the actual write order
-                                metadata.addSegment(segmentLength)
-
-                                // directly write the bytes if you are first
-                                if (metadata.hlsWrittenProgress == index) {
-                                    fileStream.write(bytes)
-
-                                    metadata.addBytesWritten(segmentLength)
-                                    metadata.setWrittenSegment(index)
-                                } else {
-                                    // no need to clone as there will be no modification of this bytearray
-                                    pendingData[index] = bytes
-                                }
-
-                                // write the cached bytes submitted by other threads
-                                while (true) {
-                                    val cache =
-                                        pendingData.remove(metadata.hlsWrittenProgress) ?: break
-                                    val cacheLength = cache.size.toLong()
-
-                                    fileStream.write(cache)
-
-                                    metadata.addBytesWritten(cacheLength)
-                                    metadata.setWrittenSegment(metadata.hlsWrittenProgress)
-                                }
-                            } catch (t: Throwable) {
-                                // this is in case of write fail
-                                logError(t)
-                                if (metadata.type != DownloadType.IsStopped) {
-                                    metadata.type = DownloadType.IsFailed
-                                }
-                            }
-                        }
-                    }
+            if (audioItems == null) {
+                if (startAt == 0) {
+                    writeInitSegment(items, fileStream, metadata)
                 }
+                downloadSegments(items, fileStream, startAt, metadata, fileMutex, parallelConnections)
+            } else {
+                downloadMuxed(
+                    context,
+                    items,
+                    audioItems,
+                    fileStream,
+                    metadata,
+                    fileMutex,
+                    parallelConnections
+                )
             }
 
-            // fast stop as the jobs may be in a slow request
-            metadata.setOnStop {
-                jobs.cancel()
-            }
-
-            jobs.join()
             fileChecker.cancel()
 
             metadata.removeStopListener()
@@ -1496,6 +1430,161 @@ object VideoDownloadManager {
             fileStream?.closeQuietly()
             metadata.close()
         }
+    }
+
+    private suspend fun writeInitSegment(
+        items: M3u8Helper2.LazyHlsDownloadData,
+        output: OutputStream,
+        metadata: DownloadMetaData,
+    ) {
+        val initSegment = items.resolveInitSegment() ?: return
+        output.write(initSegment)
+        metadata.addBytes(initSegment.size.toLong())
+        metadata.addBytesWritten(initSegment.size.toLong())
+    }
+
+    /** Downloads the video and the audio on their own and then muxes them into [output] */
+    private suspend fun downloadMuxed(
+        context: Context,
+        video: M3u8Helper2.LazyHlsDownloadData,
+        audio: M3u8Helper2.LazyHlsDownloadData,
+        output: OutputStream,
+        metadata: DownloadMetaData,
+        fileMutex: Mutex,
+        parallelConnections: Int,
+    ) {
+        val videoFile = File.createTempFile("hls_video", null, context.cacheDir)
+        val audioFile = File.createTempFile("hls_audio", null, context.cacheDir)
+        val muxedFile = File.createTempFile("hls_muxed", ".mp4", context.cacheDir)
+        try {
+            for ((segments, file) in listOf(video to videoFile, audio to audioFile)) {
+                metadata.hlsWrittenProgress = 0
+                file.outputStream().use { trackStream ->
+                    writeInitSegment(segments, trackStream, metadata)
+                    downloadSegments(segments, trackStream, 0, metadata, fileMutex, parallelConnections)
+                }
+                if (metadata.type == DownloadType.IsStopped || metadata.type == DownloadType.IsFailed) return
+            }
+
+            TrackMuxer.mux(videoFile, audioFile, muxedFile)
+            muxedFile.inputStream().use { it.copyTo(output) }
+        } finally {
+            videoFile.delete()
+            audioFile.delete()
+            muxedFile.delete()
+        }
+    }
+
+    /**
+     * Downloads the segments of [items] from [startAt] in parallel and writes them to [output] in order
+     * see @downloadexplanation for explanation of this download strategy,
+     * this keeps all jobs working at all times,
+     * does several connections in parallel instead of a regular for loop to improve
+     * download speed
+     */
+    private suspend fun downloadSegments(
+        items: M3u8Helper2.LazyHlsDownloadData,
+        output: OutputStream,
+        startAt: Int,
+        metadata: DownloadMetaData,
+        fileMutex: Mutex,
+        parallelConnections: Int,
+    ) = coroutineScope {
+        val currentMutex = Mutex()
+        val current = (startAt until items.size).iterator()
+        val pendingData: HashMap<Int, ByteArray> = hashMapOf()
+
+        val jobs = (0 until parallelConnections).map {
+            launch(Dispatchers.IO) {
+                while (true) {
+                    if (!isActive) return@launch
+
+                    var isTooFarAhead = false
+                    fileMutex.withLock {
+                        if (metadata.type == DownloadType.IsStopped
+                            || metadata.type == DownloadType.IsFailed
+                        ) return@launch
+
+                        // Limit RAM usage by throttling if too much data is downloaded but not yet written to disk
+                        // 50MB limit
+                        if (metadata.bytesDownloaded - metadata.bytesWritten > 50_000_000) {
+                            isTooFarAhead = true
+                        }
+                    }
+
+                    if (isTooFarAhead) {
+                        delay(500)
+                        continue
+                    }
+
+                    // mutex just in case, we never want this to fail due to multithreading
+                    val index = currentMutex.withLock {
+                        if (!current.hasNext()) return@launch
+                        current.nextInt()
+                    }
+
+                    // in case something has gone wrong set to failed if the fail is not caused by
+                    // user cancellation
+                    val bytes = items.resolveLinkSafe(index) ?: run {
+                        fileMutex.withLock {
+                            if (metadata.type != DownloadType.IsStopped) {
+                                metadata.type = DownloadType.IsFailed
+                            }
+                        }
+                        return@launch
+                    }
+
+                    fileMutex.withLock {
+                        try {
+                            // user pause
+                            while (metadata.type == DownloadType.IsPaused) delay(100)
+                            // if stopped then break to delete
+                            if (metadata.type == DownloadType.IsStopped || metadata.type == DownloadType.IsFailed || !isActive) return@launch
+
+                            val segmentLength = bytes.size.toLong()
+                            // send notification, no matter the actual write order
+                            metadata.addSegment(segmentLength)
+
+                            // directly write the bytes if you are first
+                            if (metadata.hlsWrittenProgress == index) {
+                                output.write(bytes)
+
+                                metadata.addBytesWritten(segmentLength)
+                                metadata.setWrittenSegment(index)
+                            } else {
+                                // no need to clone as there will be no modification of this bytearray
+                                pendingData[index] = bytes
+                            }
+
+                            // write the cached bytes submitted by other threads
+                            while (true) {
+                                val cache =
+                                    pendingData.remove(metadata.hlsWrittenProgress) ?: break
+                                val cacheLength = cache.size.toLong()
+
+                                output.write(cache)
+
+                                metadata.addBytesWritten(cacheLength)
+                                metadata.setWrittenSegment(metadata.hlsWrittenProgress)
+                            }
+                        } catch (t: Throwable) {
+                            // this is in case of write fail
+                            logError(t)
+                            if (metadata.type != DownloadType.IsStopped) {
+                                metadata.type = DownloadType.IsFailed
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // fast stop as the jobs may be in a slow request
+        metadata.setOnStop {
+            jobs.cancel()
+        }
+
+        jobs.join()
     }
 
     private fun getDisplayName(name: String, extension: String): String {
